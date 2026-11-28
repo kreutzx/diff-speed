@@ -1,21 +1,24 @@
 // solve.js — a fast drop-in replacement for makefun-diff 1.0.0.
 //
 // run(input) returns exactly the patch makefun-diff 1.0.0 returns for
-// input { old, new }, byte for byte: same line splitting (cut after every
-// "\n", a trailing line without one is still a line), same edit script
-// (common prefix, common suffix of the rest, then Myers's greedy search
-// in which a deletion wins every tie and no edge diagonal is pruned),
-// and the same patch text (header line, hunks with up to 3 kept lines of
-// context, change runs listing deletions before insertions, "%" after a
-// line that ends its text with no newline).
+// input { old, new }, byte for byte: same line splitting (cut after
+// every "\n", a trailing line without one is still a line), same edit
+// script (common prefix, common suffix of the rest, then Myers's greedy
+// search in which a deletion wins every tie and no edge diagonal is
+// pruned), and the same patch text (header line, hunks with up to 3
+// kept lines of context, change runs listing deletions before
+// insertions, "%" after a line that ends its text with no newline).
 //
-// Where the speed comes from: the reference search allocates a linked
-// list node for every step of every diagonal. Here the two texts are
-// interned to integer ids once (a Map from line text to id), the search
-// runs on Int32Array diagonals with no allocation inside the loop, and
-// the per-depth diagonals are kept as flat snapshots so the winning
-// path can be walked back with the very same tie-break rule that built
-// it. Nothing is cached between calls: each run() interns afresh.
+// Where the speed comes from, over the reference's linked-list search:
+// the two texts are interned to integer ids once (one Map from line
+// text to id; a bare final line is re-keyed afterwards, since only a
+// text's last line can lack its "\n"), and the search keeps each
+// depth's furthest-old-line values in a flat Int32Array — one small
+// array per depth, values biased by one so a fresh array's zero fill
+// already means "unreachable" and no clearing pass is needed. The
+// winning path is walked back through those arrays with the very same
+// tie-break that built them. Nothing is cached between calls: each
+// run() interns afresh.
 
 const KEEP = 0;
 const DEL = 1;
@@ -47,116 +50,108 @@ function lineCount(text) {
 }
 
 /**
- * Intern two texts' lines to integer ids. Lines that end in "\n" and a
- * bare final line with the same content are different lines, so they
- * intern through separate maps sharing one id counter.
+ * Intern two texts' lines to integer ids. Every line but a text's last
+ * ends in "\n", so one map keyed by content serves them all; a bare
+ * last line is then re-keyed to a fresh id — shared between the texts
+ * only when both are bare and their last lines are the same content,
+ * the one case where two bare lines are equal.
  */
 function intern(oldParts, oldBare, newParts, newBare) {
-  const withNl = new Map();
-  const noNl = new Map();
+  const map = new Map();
   let next = 0;
-  const idWith = (s) => {
-    let id = withNl.get(s);
-    if (id === undefined) { id = next++; withNl.set(s, id); }
-    return id;
-  };
-  const idBare = (s) => {
-    let id = noNl.get(s);
-    if (id === undefined) { id = next++; noNl.set(s, id); }
-    return id;
-  };
-  const fill = (parts, bare) => {
+  const fill = (parts) => {
     const ids = new Uint32Array(parts.length);
-    const last = parts.length - 1;
     for (let i = 0; i < parts.length; i++) {
-      ids[i] = bare && i === last ? idBare(parts[i]) : idWith(parts[i]);
+      const s = parts[i];
+      let id = map.get(s);
+      if (id === undefined) { id = next++; map.set(s, id); }
+      ids[i] = id;
     }
     return ids;
   };
-  return { a: fill(oldParts, oldBare), b: fill(newParts, newBare) };
+  const a = fill(oldParts);
+  const b = fill(newParts);
+  if (oldBare || newBare) {
+    const share = oldBare && newBare && oldParts[oldParts.length - 1] === newParts[newParts.length - 1];
+    if (oldBare) a[a.length - 1] = next;
+    if (newBare) b[b.length - 1] = share ? next : next + 1;
+  }
+  return { a, b };
 }
 
 /**
  * The edit script of the trimmed middle: arrays A (old ids) and B (new
  * ids), lengths n and m, whose first lines differ and whose last lines
  * differ (the caller trimmed the common prefix and suffix). Returns a
- * flat Int8Array of KEEP/DEL/INS steps in order, of length n + m minus
- * the kept lines counted once — i.e. exactly the steps of the script.
- * The search is Myers's greedy algorithm with the reference's rules:
- * furthest into the old text wins, a deletion wins a tie, a move past
- * either end is no candidate, and no diagonal is pruned.
+ * flat Int8Array of KEEP/DEL/INS steps in order. The search is Myers's
+ * greedy algorithm with the reference's rules: furthest into the old
+ * text wins, a deletion wins a tie, a move past either end is no
+ * candidate, and no diagonal is pruned. trace[d] holds depth d's
+ * values for diagonals -d..d at indices k+d, each stored as x+1 so
+ * that 0 (a fresh array's fill) means unreachable.
  */
 function middleSteps(A, B, n, m) {
-  if (n === 0) {
-    const ops = new Int8Array(m).fill(INS);
-    return ops;
-  }
-  if (m === 0) {
-    const ops = new Int8Array(n).fill(DEL);
-    return ops;
-  }
-  // trace[d] is the diagonal array after d edits: entry k + d holds the
-  // furthest old-line count reached on diagonal k, or -1 when no path
-  // of d edits reaches k (both candidate moves were impossible).
+  if (n === 0) return new Int8Array(m).fill(INS);
+  if (m === 0) return new Int8Array(n).fill(DEL);
   const trace = [];
-  let v0 = new Int32Array(1);
+  let prev = new Int32Array(1);
   {
     let x = 0;
     while (x < n && x < m && A[x] === B[x]) x++;
-    v0[0] = x;
-    trace.push(v0);
+    prev[0] = x + 1;
+    trace.push(prev);
     if (x >= n && x >= m) return new Int8Array(0);
   }
   let D = -1;
-  let prev = v0;
-  for (let d = 1; d <= n + m && D < 0; d++) {
-    const cur = new Int32Array(2 * d + 1).fill(-1);
-    // Diagonal k = -d: only an insertion can reach it, from k + 1.
+  for (let d = 1; d <= n + m; d++) {
+    const cur = new Int32Array(2 * d + 1);
+    // Diagonal -d: only an insertion from diagonal -d+1 can reach it.
     {
-      const px = prev[0];
-      if (px >= 0 && px + d - 1 < m) {
-        let x = px;
-        let y = x + d;
-        while (x < n && y < m && A[x] === B[y]) { x++; y++; }
-        cur[0] = x;
-        if (x >= n && y >= m) D = d;
-      }
+      const si = prev[0];
+      let x = si - 1;
+      let y = x + d;
+      while (x < n && y < m && A[x] === B[y]) { x++; y++; }
+      cur[0] = x + 1;
+      if (x >= n && y >= m) { D = d; trace.push(cur); break; }
     }
-    // Interior diagonals: idx is k + d in cur, so the deletion source
-    // is prev[idx - 2] and the insertion source is prev[idx].
-    if (D < 0) {
-      for (let idx = 2, k = -d + 2; k <= d - 2; idx += 2, k += 2) {
-        const pxDel = prev[idx - 2];
-        const pxIns = prev[idx];
-        const canDel = pxDel >= 0 && pxDel < n;
-        const canIns = pxIns >= 0 && pxIns - k - 1 < m;
-        if (!canDel && !canIns) continue;
-        let x = canDel && (!canIns || pxDel + 1 >= pxIns) ? pxDel + 1 : pxIns;
+    // Interior diagonals. Each diagonal's deletion source is the
+    // previous diagonal's insertion source, so it is carried over
+    // instead of loaded twice.
+    let sd = prev[0];
+    for (let k = -d + 2; k <= d - 2; k += 2) {
+      const idx = k + d;
+      const si = prev[idx]; // insertion source, diagonal k+1 (biased)
+      const canDel = sd > 0 && sd <= n;
+      const canIns = si > 0 && si - k - 2 < m;
+      if (canDel || canIns) {
+        // Biased bookkeeping: deleting reaches x = sd, inserting
+        // x = si-1; the deletion wins ties, as the reference orders.
+        let x = canDel && (!canIns || sd + 1 >= si) ? sd : si - 1;
         let y = x - k;
         while (x < n && y < m && A[x] === B[y]) { x++; y++; }
-        cur[idx] = x;
+        cur[idx] = x + 1;
         if (x >= n && y >= m) { D = d; break; }
       }
+      sd = si;
     }
-    // Diagonal k = d: only a deletion can reach it, from k - 1.
     if (D < 0) {
-      const px = prev[2 * d - 2];
-      if (px >= 0 && px < n) {
-        let x = px + 1;
-        let y = x - d;
-        while (x < n && y < m && A[x] === B[y]) { x++; y++; }
-        cur[2 * d] = x;
-        if (x >= n && y >= m) D = d;
-      }
+      // Diagonal +d: only a deletion from diagonal d-1 can reach it.
+      const sd = prev[2 * d - 2];
+      let x = sd;
+      let y = x - d;
+      while (x < n && y < m && A[x] === B[y]) { x++; y++; }
+      cur[2 * d] = x + 1;
+      if (x >= n && y >= m) D = d;
     }
     trace.push(cur);
     prev = cur;
+    if (D >= 0) break;
   }
   if (D < 0) throw new Error('diff-speed: the search ended without reaching both ends');
 
   // Walk the winning path back, re-making at each depth the same
   // choice the forward pass made (it depends only on the previous
-  // depth's diagonals, which the snapshots preserve).
+  // depth's diagonals, which the trace preserves).
   const ops = new Int8Array(n + m);
   let pos = ops.length;
   let x = n;
@@ -164,20 +159,12 @@ function middleSteps(A, B, n, m) {
   for (let d = D; d >= 1; d--) {
     const pv = trace[d - 1];
     const k = x - y;
-    let canDel = false;
-    let xDel = -2;
-    if (k !== -d) {
-      const px = pv[k + d - 2];
-      if (px >= 0 && px < n) { canDel = true; xDel = px + 1; }
-    }
-    let canIns = false;
-    let xIns = -2;
-    if (k !== d) {
-      const px = pv[k + d];
-      if (px >= 0 && px - (k + 1) < m) { canIns = true; xIns = px; }
-    }
-    const byDel = canDel && (!canIns || xDel >= xIns);
-    const prevX = byDel ? pv[k + d - 2] : pv[k + d];
+    const sd = pv[k + d - 2];
+    const si = pv[k + d];
+    const canDel = sd > 0 && sd <= n;
+    const canIns = si > 0 && si - k - 2 < m;
+    const byDel = canDel && (!canIns || sd + 1 >= si);
+    const prevX = byDel ? sd - 1 : si - 1;
     const prevY = prevX - (byDel ? k - 1 : k + 1);
     while (x > prevX && y > prevY) { ops[--pos] = KEEP; x--; y--; }
     if (x === prevX) { ops[--pos] = INS; y--; }
